@@ -21,6 +21,7 @@ from .algorithms import (
 from .exceptions import InvalidCertificate, InvalidDigest, InvalidInput, InvalidSignature, SignXMLException
 from .processor import XMLSignatureProcessor
 from .util import (
+    OMISSION_AUTHORIZATION_OBJECT_ID,
     X509CertChainVerifier,
     _remove_sig,
     add_pem_header,
@@ -28,6 +29,7 @@ from .util import (
     bytes_to_long,
     ds_tag,
     namespaces,
+    om_tag,
 )
 
 
@@ -309,6 +311,7 @@ class XMLVerifier(XMLSignatureProcessor):
         uri_resolver: Optional[Callable] = None,
         id_attribute: Optional[str] = None,
         expect_config: SignatureConfiguration = SignatureConfiguration(),
+        allow_omissions: bool = False,
         **deprecated_kwargs,
     ) -> Union[VerifyResult, List[VerifyResult]]:
         """
@@ -383,6 +386,20 @@ class XMLVerifier(XMLSignatureProcessor):
         :param expect_config:
             Expected signature configuration. Pass a :class:`SignatureConfiguration` object to describe expected
             properties of the verified signature. Signatures with unexpected configurations will fail validation.
+        :param allow_omissions:
+            If ``True``, accept documents from which authorized parts of the signed content have been omitted
+            (partial delivery). The signature must carry an omission authorization created with the
+            ``omittable_ids`` parameter of :func:`signxml.XMLSigner.sign`; the authorization is itself protected
+            by the signature. Every reference that is present in the document must resolve to a unique element
+            and pass digest validation. References that are missing must be authorized for omission, and each
+            group of references whose targets are nested inside one another must be either delivered in full or
+            omitted entirely. When ``expect_references`` is an integer, it is compared against the total number
+            of business references in the signature (i.e. excluding the omission authorization reference). On
+            success, a list of :class:`VerifyResult` objects is always returned, holding the verified content
+            that is present, in the order the business references appear in the signature. Any failure (invalid
+            signature, missing or invalid authorization, or violated group rules) raises
+            :class:`signxml.exceptions.InvalidSignature` and no partial results are returned. If ``False`` (the
+            default), verification behaves as before and all references must be present.
         :param deprecated_kwargs:
             Direct application of the parameters **require_x509**, **expect_references**, and
             **ignore_ambiguous_key_info** is deprecated. Use **expect_config** instead.
@@ -525,8 +542,19 @@ class XMLVerifier(XMLSignatureProcessor):
             )
 
         verified_signed_info = self._fromstring(verified_signed_info_c14n)
+        references = self._findall(verified_signed_info, "Reference")
+
+        if allow_omissions:
+            omission_results, reference_count = self._verify_references_with_omissions(
+                references, root, uri_resolver, c14n_algorithm, signature, key_used
+            )
+            if type(self.config.expect_references) is int and reference_count != self.config.expect_references:
+                msg = "Expected to find {} references, but found {}"
+                raise InvalidSignature(msg.format(self.config.expect_references, reference_count))
+            return omission_results
+
         verify_results: List[VerifyResult] = []
-        for idx, reference in enumerate(self._findall(verified_signed_info, "Reference")):
+        for idx, reference in enumerate(references):
             verify_results.append(
                 self._verify_reference(reference, idx, root, uri_resolver, c14n_algorithm, signature, key_used)
             )
@@ -540,6 +568,153 @@ class XMLVerifier(XMLSignatureProcessor):
             if type(self.config.expect_references) is int and self.config.expect_references == 1
             else verify_results
         )
+
+    def _verify_references_with_omissions(
+        self,
+        references,
+        root,
+        uri_resolver,
+        c14n_algorithm,
+        signature,
+        signature_key_used,
+    ):
+        """
+        Verify references for a partial delivery. Returns the list of VerifyResults for the business
+        references that are present (in signature order), along with the total number of business
+        references in the signature.
+        """
+        authorization_uri = "#" + OMISSION_AUTHORIZATION_OBJECT_ID
+        indexed_references = list(enumerate(references))
+        authorizations = [(i, r) for i, r in indexed_references if r.get("URI") == authorization_uri]
+        business_references = [(i, r) for i, r in indexed_references if r.get("URI") != authorization_uri]
+        if len(authorizations) == 0:
+            raise InvalidSignature(
+                "allow_omissions is set, but the signature carries no omission authorization"
+            )
+        if len(authorizations) > 1:
+            raise InvalidSignature("Signature carries more than one omission authorization")
+
+        # The authorization is protected by the signature: it is covered by a reference of its own, so
+        # verifying that reference's digest authenticates the authorization as it was at signing time.
+        authz_idx, authz_ref = authorizations[0]
+        authz_result = self._verify_reference_for_omissions(
+            authz_ref, authz_idx, root, uri_resolver, c14n_algorithm, signature, signature_key_used
+        )
+        omittable_groups = self._parse_omission_authorization(authz_result.signed_xml)
+
+        business_reference_ids = set()
+        for _, reference in business_references:
+            uri = reference.get("URI")
+            if uri is not None and uri.startswith("#") and not uri.startswith("#xpointer("):
+                business_reference_ids.add(uri[1:])
+
+        id_to_group = {}
+        for group_idx, group in enumerate(omittable_groups):
+            for reference_id in group:
+                if reference_id not in business_reference_ids:
+                    raise InvalidSignature(
+                        f"Omission authorization names reference id {reference_id!r}, "
+                        "which is not referenced by the signature"
+                    )
+                id_to_group[reference_id] = group_idx
+
+        verify_results: List[VerifyResult] = []
+        absent_ids = set()
+        for idx, reference in business_references:
+            uri = reference.get("URI")
+            if (
+                uri is not None
+                and uri.startswith("#")
+                and not uri.startswith("#xpointer(")
+                and self._find_same_document_target(root, uri) is None
+            ):
+                absent_ids.add(uri[1:])
+                continue
+            verify_results.append(
+                self._verify_reference_for_omissions(
+                    reference, idx, root, uri_resolver, c14n_algorithm, signature, signature_key_used
+                )
+            )
+
+        for reference_id in absent_ids:
+            if reference_id not in id_to_group:
+                raise InvalidSignature(
+                    f"Reference {reference_id} is missing from the document, "
+                    "but is not authorized to be omitted"
+                )
+        for group in omittable_groups:
+            missing = [reference_id for reference_id in group if reference_id in absent_ids]
+            if 0 < len(missing) < len(group):
+                raise InvalidSignature(
+                    "References nested inside one another must be delivered together or omitted "
+                    f"together; group {group} is only partially delivered"
+                )
+        return verify_results, len(business_references)
+
+    def _verify_reference_for_omissions(
+        self,
+        reference,
+        index,
+        root,
+        uri_resolver,
+        c14n_algorithm,
+        signature,
+        signature_key_used,
+    ):
+        try:
+            return self._verify_reference(
+                reference, index, root, uri_resolver, c14n_algorithm, signature, signature_key_used
+            )
+        except InvalidSignature:
+            raise
+        except InvalidInput as e:
+            raise InvalidSignature(str(e))
+
+    def _find_same_document_target(self, root, uri):
+        """
+        Return the element a same-document ``#id`` reference URI resolves to, or None if no element
+        matches. Raise if the match is not unique.
+        """
+        for id_attribute in self.id_attributes:
+            xpath_query = f"//*[@*[local-name() = '{id_attribute}']=$uri]"
+            results = root.xpath(xpath_query, uri=uri.lstrip("#"))
+            if len(results) > 1:
+                raise InvalidSignature(f"Ambiguous reference URI {uri} resolved to {len(results)} nodes")
+            elif len(results) == 1:
+                return results[0]
+        return None
+
+    def _parse_omission_authorization(self, authorization_object):
+        """
+        Parse a verified (digest-checked) omission authorization object into a list of omittable
+        groups, each a list of reference ids.
+        """
+        if authorization_object is None or authorization_object.tag != ds_tag("Object"):
+            raise InvalidSignature("Omission authorization is missing or not a ds:Object element")
+        children = [child for child in authorization_object if isinstance(child.tag, str)]
+        if len(children) != 1 or children[0].tag != om_tag("OmissionAuthorization"):
+            raise InvalidSignature("Omission authorization object has unexpected content")
+        groups, seen = [], set()
+        for group_el in children[0]:
+            if group_el.tag != om_tag("OmittableGroup"):
+                raise InvalidSignature("Omission authorization has unexpected content")
+            group = []
+            for reference_el in group_el:
+                reference_id = None
+                if reference_el.tag == om_tag("Reference") and reference_el.text is not None:
+                    reference_id = reference_el.text.strip()
+                if not reference_id:
+                    raise InvalidSignature("Omission authorization contains an invalid reference entry")
+                if reference_id in seen:
+                    raise InvalidSignature(
+                        f"Omission authorization lists reference id {reference_id!r} more than once"
+                    )
+                seen.add(reference_id)
+                group.append(reference_id)
+            if len(group) == 0:
+                raise InvalidSignature("Omission authorization contains an empty group")
+            groups.append(group)
+        return groups
 
     def _verify_reference(
         self,

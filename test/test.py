@@ -4,6 +4,7 @@ import itertools
 import os
 import re
 import sys
+import tempfile
 import unittest
 from base64 import b64decode, b64encode
 from concurrent.futures import ThreadPoolExecutor
@@ -781,6 +782,278 @@ class TestSignXML(unittest.TestCase, LoadExampleKeys):
         with self.assertRaisesRegex(InvalidInput, "Signature method RSA_SHA1 forbidden by configuration"):
             verifier.verify(signed, x509_cert=cert)
         verifier.verify(signed, x509_cert=cert, expect_config=sha1_ok)
+
+
+class TestPartialDelivery(unittest.TestCase, LoadExampleKeys):
+    """
+    Tests for partial delivery of signed documents: XMLSigner(...).sign(..., omittable_ids=...) and
+    XMLVerifier().verify(..., allow_omissions=True).
+    """
+
+    def setUp(self):
+        self.cert, self.key = self.load_example_keys()
+
+    def load_example_doc_with_ids(self):
+        doc = etree.parse(os.path.join(os.path.dirname(__file__), "example.xml")).getroot()
+        for country in doc.findall("country"):
+            country.set("Id", country.get("name"))
+        return doc
+
+    @staticmethod
+    def make_nested_doc():
+        return etree.fromstring(
+            '<root><section Id="S1"><item Id="I1">a<sub Id="U1">deep</sub></item></section>'
+            '<item Id="I2">b</item></root>'
+        )
+
+    def sign_and_publish(self, doc, reference_uri, omittable_ids):
+        signature = XMLSigner(method=methods.detached).sign(
+            doc, key=self.key, cert=self.cert, reference_uri=reference_uri, omittable_ids=omittable_ids
+        )
+        # Publish: keep the original root and append the signature as a direct child of it
+        doc.append(signature)
+        return etree.tostring(doc)
+
+    def verify_partial(self, data, **kwargs):
+        kwargs.setdefault("expect_config", SignatureConfiguration(expect_references=True))
+        return XMLVerifier().verify(data, x509_cert=self.cert, allow_omissions=True, **kwargs)
+
+    @staticmethod
+    def drop_elements(data, *ids):
+        doc = etree.fromstring(data)
+        for id_ in ids:
+            element = doc.xpath(".//*[@Id=$id_]", id_=id_)[0]
+            element.getparent().remove(element)
+        return etree.tostring(doc)
+
+    def test_partial_delivery_example(self):
+        # Sign three segments of the document, authorizing omission of the Singapore segment
+        doc = self.load_example_doc_with_ids()
+        signature = XMLSigner(method=methods.detached).sign(
+            doc,
+            key=self.key,
+            cert=self.cert,
+            reference_uri=["#Liechtenstein", "#Singapore", "#Panama"],
+            omittable_ids=["Singapore"],
+        )
+        # Publish: keep the original root and append the returned signature as its direct child
+        doc.append(signature)
+        signed_document = etree.tostring(doc)
+
+        # The omission authorization is protected by the signature, so it survives save/reload
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".xml") as fh:
+            fh.write(signed_document)
+            path = fh.name
+        try:
+            with open(path, "rb") as fh:
+                reloaded_document = fh.read()
+        finally:
+            os.unlink(path)
+
+        config = SignatureConfiguration(expect_references=True)
+        # Full delivery: all three segments verify, in signature reference order
+        results = XMLVerifier().verify(
+            reloaded_document, x509_cert=self.cert, expect_config=config, allow_omissions=True
+        )
+        self.assertEqual([r.signed_xml.get("Id") for r in results], ["Liechtenstein", "Singapore", "Panama"])
+
+        # Partial delivery: the authorized segment may be omitted; the rest still verifies
+        partial_document = self.drop_elements(reloaded_document, "Singapore")
+        results = XMLVerifier().verify(
+            partial_document, x509_cert=self.cert, expect_config=config, allow_omissions=True
+        )
+        self.assertEqual([r.signed_xml.get("Id") for r in results], ["Liechtenstein", "Panama"])
+
+        # Omitting a segment that was not authorized for omission fails verification
+        with self.assertRaises(InvalidSignature):
+            XMLVerifier().verify(
+                self.drop_elements(reloaded_document, "Panama"),
+                x509_cert=self.cert,
+                expect_config=config,
+                allow_omissions=True,
+            )
+
+    def test_omittable_ids_empty_list_means_all_mandatory(self):
+        doc = self.load_example_doc_with_ids()
+        signed_document = self.sign_and_publish(
+            doc, ["#Liechtenstein", "#Singapore", "#Panama"], omittable_ids=[]
+        )
+        # The authorization object is emitted even when no omissions are authorized
+        sig = etree.fromstring(signed_document).find("{http://www.w3.org/2000/09/xmldsig#}Signature")
+        self.assertIsNotNone(sig.find("{http://www.w3.org/2000/09/xmldsig#}Object"))
+        results = self.verify_partial(signed_document)
+        self.assertEqual(3, len(results))
+        for omitted in "Liechtenstein", "Singapore", "Panama":
+            with self.assertRaises(InvalidSignature):
+                self.verify_partial(self.drop_elements(signed_document, omitted))
+
+    def test_nested_reference_targets_form_one_group(self):
+        references = ["#S1", "#I1", "#U1", "#I2"]
+        # S1 contains I1 contains U1, so {S1, I1, U1} must be delivered together or omitted together
+        signed_document = self.sign_and_publish(self.make_nested_doc(), references, ["S1", "I1", "U1"])
+        results = self.verify_partial(signed_document)
+        self.assertEqual([r.signed_xml.get("Id") for r in results], ["S1", "I1", "U1", "I2"])
+        # Omitting S1 omits the whole group; I2 remains and verifies
+        results = self.verify_partial(self.drop_elements(signed_document, "S1"))
+        self.assertEqual([r.signed_xml.get("Id") for r in results], ["I2"])
+        # I2 is not omittable
+        with self.assertRaises(InvalidSignature):
+            self.verify_partial(self.drop_elements(signed_document, "I2"))
+        # Omitting only I1 breaks the group (and the digest of S1)
+        with self.assertRaises(InvalidSignature):
+            self.verify_partial(self.drop_elements(signed_document, "I1"))
+
+    def test_group_is_omittable_only_if_every_member_is_authorized(self):
+        references = ["#S1", "#I1", "#U1", "#I2"]
+        # S1 is not in omittable_ids, so the whole nested group {S1, I1, U1} is mandatory
+        signed_document = self.sign_and_publish(self.make_nested_doc(), references, ["I1", "U1"])
+        results = self.verify_partial(signed_document)
+        self.assertEqual(4, len(results))
+        with self.assertRaises(InvalidSignature):
+            self.verify_partial(self.drop_elements(signed_document, "S1"))
+        with self.assertRaises(InvalidSignature):
+            self.verify_partial(self.drop_elements(signed_document, "I1"))
+
+    def test_group_cannot_be_split_by_rearranging_the_document(self):
+        references = ["#S1", "#I1", "#U1", "#I2"]
+        signed_document = self.sign_and_publish(self.make_nested_doc(), references, ["S1", "I1", "U1"])
+        # Omit S1 but keep I1 by moving it out of the omitted subtree: the group is only
+        # partially delivered, which must be rejected
+        doc = etree.fromstring(signed_document)
+        section = doc.find("section")
+        doc.append(section.find("item"))
+        doc.remove(section)
+        with self.assertRaises(InvalidSignature):
+            self.verify_partial(etree.tostring(doc))
+
+    def test_results_follow_business_reference_order(self):
+        doc = self.load_example_doc_with_ids()
+        signed_document = self.sign_and_publish(
+            doc, ["#Panama", "#Liechtenstein", "#Singapore"], omittable_ids=["Singapore"]
+        )
+        results = self.verify_partial(self.drop_elements(signed_document, "Singapore"))
+        self.assertEqual([r.signed_xml.get("Id") for r in results], ["Panama", "Liechtenstein"])
+
+    def test_expect_references_counts_business_references(self):
+        doc = self.load_example_doc_with_ids()
+        signed_document = self.sign_and_publish(
+            doc, ["#Liechtenstein", "#Singapore", "#Panama"], omittable_ids=["Singapore"]
+        )
+        # The signature contains 3 business references plus 1 omission authorization reference
+        signature = etree.fromstring(signed_document).find("{http://www.w3.org/2000/09/xmldsig#}Signature")
+        refs = signature.findall(".//{http://www.w3.org/2000/09/xmldsig#}Reference")
+        self.assertEqual(4, len(refs))
+        config = SignatureConfiguration(expect_references=3)
+        results = self.verify_partial(signed_document, expect_config=config)
+        self.assertEqual(3, len(results))
+        # The count applies to the references in the signature, not the delivered subset
+        results = self.verify_partial(self.drop_elements(signed_document, "Singapore"), expect_config=config)
+        self.assertEqual(2, len(results))
+        with self.assertRaises(InvalidSignature):
+            self.verify_partial(signed_document, expect_config=SignatureConfiguration(expect_references=4))
+
+    def test_omission_authorization_is_signature_protected(self):
+        doc = self.load_example_doc_with_ids()
+        signed_document = self.sign_and_publish(
+            doc, ["#Liechtenstein", "#Singapore"], omittable_ids=["Singapore"]
+        )
+        # Tampering with the authorization content invalidates its reference digest
+        tampered = etree.fromstring(signed_document)
+        ns = "{https://github.com/XML-Security/signxml/omissions}"
+        tampered.find(f".//{ns}Reference").text = "Liechtenstein"
+        with self.assertRaises(InvalidSignature):
+            self.verify_partial(etree.tostring(tampered))
+
+        # Removing the authorization object removes the authorization
+        tampered = etree.fromstring(signed_document)
+        obj = tampered.find(".//{http://www.w3.org/2000/09/xmldsig#}Object")
+        obj.getparent().remove(obj)
+        with self.assertRaises(InvalidSignature):
+            self.verify_partial(etree.tostring(tampered))
+
+        # An authorization that names an unreferenced id is invalid
+        tampered = etree.fromstring(signed_document)
+        tampered.find(f".//{ns}Reference").text = "Nosuchid"
+        with self.assertRaises(InvalidSignature):
+            self.verify_partial(etree.tostring(tampered))
+
+    def test_missing_authorization_and_ambiguous_targets(self):
+        doc = self.load_example_doc_with_ids()
+        # Signatures created without omittable_ids carry no authorization
+        signed_document = self.sign_and_publish(doc, ["#Liechtenstein", "#Singapore"], omittable_ids=None)
+        with self.assertRaises(InvalidSignature):
+            self.verify_partial(signed_document)
+
+        # A duplicate Id in the delivered document makes the reference ambiguous
+        signed_document = self.sign_and_publish(doc, ["#Liechtenstein"], omittable_ids=[])
+        tampered = etree.fromstring(signed_document)
+        tampered.append(etree.fromstring('<country Id="Liechtenstein"><rank>0</rank></country>'))
+        with self.assertRaises(InvalidSignature):
+            self.verify_partial(etree.tostring(tampered))
+
+    def test_payload_tampering_fails(self):
+        doc = self.load_example_doc_with_ids()
+        signed_document = self.sign_and_publish(doc, ["#Liechtenstein", "#Singapore"], omittable_ids=["Singapore"])
+        tampered = etree.fromstring(signed_document)
+        tampered.find("country[@Id='Liechtenstein']/rank").text = "999"
+        with self.assertRaises(InvalidSignature):
+            self.verify_partial(etree.tostring(tampered))
+
+    def test_allow_omissions_defaults_to_false_and_old_usage_is_unchanged(self):
+        doc = self.load_example_doc_with_ids()
+        signed_document = self.sign_and_publish(
+            doc, ["#Liechtenstein", "#Singapore"], omittable_ids=["Singapore"]
+        )
+        # Without allow_omissions, all references (including the authorization) must be present
+        results = XMLVerifier().verify(
+            signed_document, x509_cert=self.cert, expect_config=SignatureConfiguration(expect_references=3)
+        )
+        self.assertEqual(3, len(results))
+        # Partial deliveries are rejected the same way as before
+        with self.assertRaises(InvalidInput):
+            XMLVerifier().verify(
+                self.drop_elements(signed_document, "Singapore"),
+                x509_cert=self.cert,
+                expect_config=SignatureConfiguration(expect_references=True),
+            )
+
+    def test_invalid_omittable_ids_inputs(self):
+        signer = XMLSigner(method=methods.detached)
+        good_doc = self.load_example_doc_with_ids()
+        references = ["#Liechtenstein", "#Singapore"]
+
+        def sign(doc=good_doc, reference_uri=references, omittable_ids=[], method=methods.detached):
+            return XMLSigner(method=method).sign(
+                doc, key=self.key, cert=self.cert, reference_uri=reference_uri, omittable_ids=omittable_ids
+            )
+
+        with self.assertRaises(InvalidInput):
+            sign(omittable_ids=["Nosuchid"])  # unknown id
+        with self.assertRaises(InvalidInput):
+            sign(omittable_ids=["Singapore", "Singapore"])  # duplicate id
+        with self.assertRaises(InvalidInput):
+            sign(omittable_ids="Singapore")  # not a list
+        with self.assertRaises(InvalidInput):
+            sign(omittable_ids=[5])  # non-string entry
+        with self.assertRaises(InvalidInput):
+            sign(reference_uri=["#Liechtenstein", "#Liechtenstein"])  # duplicate URI
+        with self.assertRaises(InvalidInput):
+            sign(reference_uri=["Liechtenstein"])  # URI without '#'
+        with self.assertRaises(InvalidInput):
+            sign(reference_uri=["#"])  # empty id
+        with self.assertRaises(InvalidInput):
+            sign(reference_uri=["#Nosuchid"])  # unresolvable target
+        with self.assertRaises(InvalidInput):
+            sign(reference_uri=None)  # reference_uri is required
+        with self.assertRaises(InvalidInput):
+            sign(method=methods.enveloped)  # only detached is supported
+        with self.assertRaises(InvalidInput):
+            sign(doc=etree.fromstring('<root><a Id="x"/><b Id="x"/></root>'), reference_uri=["#x"])  # ambiguous
+        with self.assertRaises(InvalidInput):
+            sign(doc=etree.fromstring('<root><a ID="x"/></root>'), reference_uri=["#x"])  # Id must be namespace-less
+        # omittable_ids=None (the default) emits no authorization and signs as before
+        signature = sign(omittable_ids=None)
+        self.assertIsNone(signature.find("{http://www.w3.org/2000/09/xmldsig#}Object"))
 
 
 class TestXAdES(unittest.TestCase, LoadExampleKeys):

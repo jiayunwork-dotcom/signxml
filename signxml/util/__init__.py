@@ -64,6 +64,24 @@ def xades141_tag(tag):
     return QName(namespaces.xades141, tag)
 
 
+OMISSION_AUTHORIZATION_NAMESPACE = "https://github.com/XML-Security/signxml/omissions"
+"""
+Namespace of the XML vocabulary used to record, inside a signature, which references may be
+omitted from a partial delivery of the signed document. See the ``omittable_ids`` parameter of
+:func:`signxml.XMLSigner.sign` and the ``allow_omissions`` parameter of :func:`signxml.XMLVerifier.verify`.
+"""
+
+OMISSION_AUTHORIZATION_OBJECT_ID = "signxml-omission-authorization"
+"""
+Value of the ``Id`` attribute of the ``ds:Object`` element that carries the omission authorization
+inside a signature.
+"""
+
+
+def om_tag(tag):
+    return QName(OMISSION_AUTHORIZATION_NAMESPACE, tag)
+
+
 @dataclass
 class SigningSettings:
     key: Any

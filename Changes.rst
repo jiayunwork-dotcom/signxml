@@ -1,3 +1,14 @@
+Changes for v4.3.0 (unreleased)
+===============================
+
+- Add support for partial delivery of signed documents. ``XMLSigner.sign()``
+  now accepts an ``omittable_ids`` parameter (detached method only) that
+  records, inside the signature and protected by it, which references may be
+  omitted from the delivered document. References whose targets are nested
+  inside one another must be delivered together or omitted together.
+  ``XMLVerifier.verify()`` now accepts an ``allow_omissions`` parameter to
+  verify such partial deliveries against the signed authorization.
+
 Changes for v4.2.0 (2025-08-19)
 ===============================
 

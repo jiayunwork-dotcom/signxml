@@ -19,6 +19,8 @@ from .algorithms import (
 from .exceptions import InvalidInput
 from .processor import XMLSignatureProcessor
 from .util import (
+    OMISSION_AUTHORIZATION_NAMESPACE,
+    OMISSION_AUTHORIZATION_OBJECT_ID,
     SigningSettings,
     _remove_sig,
     bits_to_bytes_unit,
@@ -29,6 +31,7 @@ from .util import (
     iterate_pem,
     long_to_bytes,
     namespaces,
+    om_tag,
     strip_pem_header,
 )
 
@@ -136,6 +139,7 @@ class XMLSigner(XMLSignatureProcessor):
         always_add_key_value: bool = False,
         inclusive_ns_prefixes: Optional[List[str]] = None,
         signature_properties: Optional[Union[_Element, List[_Element]]] = None,
+        omittable_ids: Optional[List[str]] = None,
         exclude_c14n_transform_element: bool = False,
     ) -> _Element:
         """
@@ -184,6 +188,20 @@ class XMLSigner(XMLSignatureProcessor):
         :param signature_properties:
             One or more Elements that are to be included in the SignatureProperies section when using the detached
             method.
+        :param omittable_ids:
+            Authorize partial delivery of the signed document (only supported when ``method`` is ``detached``).
+            Pass a list of reference ids (the values of ``reference_uri`` with the leading ``#`` removed) that the
+            recipient is allowed to omit from the delivered document. The authorization is recorded in a
+            ``ds:Object`` element inside the signature and protected by the signature value, so it remains
+            authoritative even after the signed document is serialized and re-parsed. When this parameter is set,
+            ``reference_uri`` must be a list of distinct, non-empty ``#id`` URIs, each of which must resolve to
+            exactly one element carrying a namespace-less ``Id`` attribute among the descendants of the document
+            root. References whose targets are nested inside each other (directly or transitively) form a group
+            that must always be delivered together; such a group may only be omitted if every one of its members
+            is listed in ``omittable_ids``. Pass an empty list to enable partial delivery verification while
+            requiring all references to be delivered. If ``None`` (the default), no omission authorization is
+            emitted and signing behaves as before. Recipients verify partial deliveries by calling
+            ``XMLVerifier().verify(..., allow_omissions=True)``.
         :param exclude_c14n_transform_element:
             When set to True, the c14n algorithm is not added to the signature's Transforms element. By default,
             all transforms including canonicalization are added to the Transforms element, and in most cases this
@@ -201,6 +219,9 @@ class XMLSigner(XMLSignatureProcessor):
         """
         if id_attribute is not None:
             self.id_attributes = (id_attribute,)
+
+        if omittable_ids is not None and self.construction_method != SignatureConstructionMethod.detached:
+            raise InvalidInput("omittable_ids is only supported when method is set to detached")
 
         if isinstance(cert, (str, bytes)):
             cert_chain = list(iterate_pem(cert))
@@ -229,12 +250,22 @@ class XMLSigner(XMLSignatureProcessor):
 
         sig_root, doc_root, c14n_inputs, references = self._unpack(data, input_references)
 
+        omission_authorization_el = None
+        if omittable_ids is not None:
+            references, c14n_inputs, omission_authorization_el = self._prepare_omission_authorization(
+                doc_root, input_references, omittable_ids
+            )
+
         if self.construction_method == SignatureConstructionMethod.detached and signature_properties is not None:
             references.append(SignatureReference(URI="#prop"))
             if signature_properties is not None and not isinstance(signature_properties, list):
                 signature_properties = [signature_properties]
             signature_properties_el = self._build_signature_properties(signature_properties)
             c14n_inputs.append(signature_properties_el)
+
+        if omission_authorization_el is not None:
+            references.append(SignatureReference(URI="#" + OMISSION_AUTHORIZATION_OBJECT_ID))
+            c14n_inputs.append(omission_authorization_el)
 
         signed_info_node, signature_value_node = self._build_sig(
             sig_root,
@@ -288,6 +319,9 @@ class XMLSigner(XMLSignatureProcessor):
         if self.construction_method == SignatureConstructionMethod.detached and signature_properties is not None:
             sig_root.append(signature_properties_el)
 
+        if omission_authorization_el is not None:
+            sig_root.append(omission_authorization_el)
+
         return doc_root if self.construction_method == SignatureConstructionMethod.enveloped else sig_root
 
     def _preprocess_reference_uri(self, reference_uris):
@@ -299,6 +333,102 @@ class XMLSigner(XMLSignatureProcessor):
             ref if isinstance(ref, SignatureReference) else SignatureReference(URI=ref) for ref in reference_uris
         )
         return references
+
+    def _prepare_omission_authorization(self, doc_root, input_references, omittable_ids):
+        """
+        Validate the reference URIs and ``omittable_ids`` inputs, resolve every reference to its target
+        element, compute the co-delivery groups implied by the document structure, and build the signed
+        omission authorization object. Returns the references and c14n inputs to sign, along with the
+        authorization element.
+        """
+        if input_references is None:
+            raise InvalidInput("omittable_ids requires reference_uri to be set")
+        if isinstance(omittable_ids, (str, bytes)) or not isinstance(omittable_ids, (list, tuple)):
+            raise InvalidInput("omittable_ids must be a list of strings")
+        omittable: List[str] = []
+        for omittable_id in omittable_ids:
+            if not isinstance(omittable_id, str) or len(omittable_id) == 0:
+                raise InvalidInput("omittable_ids entries must be non-empty strings")
+            if omittable_id in omittable:
+                raise InvalidInput(f"Duplicate entry in omittable_ids: {omittable_id}")
+            omittable.append(omittable_id)
+
+        reference_ids, targets, references = [], [], []
+        for reference in input_references:
+            uri = reference.URI
+            if not isinstance(uri, str) or not uri.startswith("#") or len(uri) == 1 or uri.startswith("#xpointer("):
+                raise InvalidInput(
+                    "When omittable_ids is set, every reference URI must be a non-empty same-document "
+                    "identifier of the form '#id'"
+                )
+            reference_id = uri[1:]
+            if reference_id == OMISSION_AUTHORIZATION_OBJECT_ID:
+                raise InvalidInput(f"Reference id {OMISSION_AUTHORIZATION_OBJECT_ID!r} is reserved")
+            if reference_id in reference_ids:
+                raise InvalidInput(f"Duplicate reference URI: {uri}")
+            matches = doc_root.xpath(".//*[@Id=$reference_id]", reference_id=reference_id)
+            if len(matches) == 0:
+                raise InvalidInput(f"Unable to resolve reference URI: {uri}")
+            if len(matches) > 1:
+                raise InvalidInput(f"Ambiguous reference URI {uri} resolved to {len(matches)} nodes")
+            reference_ids.append(reference_id)
+            targets.append(matches[0])
+            references.append(reference)
+
+        for omittable_id in omittable:
+            if omittable_id not in reference_ids:
+                raise InvalidInput(f"omittable_ids entry {omittable_id!r} does not match any reference URI")
+
+        groups = self._group_coreferenced_targets(targets)
+        omittable_set = set(omittable)
+        omittable_groups = [
+            [reference_ids[i] for i in group]
+            for group in groups
+            if all(reference_ids[i] in omittable_set for i in group)
+        ]
+        omission_authorization_el = self._build_omission_authorization_element(omittable_groups)
+        c14n_inputs = [self.get_root(target) for target in targets]
+        return references, c14n_inputs, omission_authorization_el
+
+    @staticmethod
+    def _group_coreferenced_targets(targets):
+        """
+        Group reference targets that are nested inside each other. Two targets belong to the same group
+        if one is an ancestor of the other, transitively. Returns a list of groups, each a list of
+        indices into **targets**, ordered by first appearance.
+        """
+        parent = list(range(len(targets)))
+
+        def find(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        for i, target in enumerate(targets):
+            ancestors = set(target.iterancestors())
+            for j in range(i + 1, len(targets)):
+                if targets[j] in ancestors or target in set(targets[j].iterancestors()):
+                    parent_i, parent_j = find(i), find(j)
+                    if parent_i != parent_j:
+                        parent[parent_i] = parent_j
+
+        groups: dict = {}
+        for i in range(len(targets)):
+            groups.setdefault(find(i), []).append(i)
+        return [groups[key] for key in sorted(groups, key=lambda key: groups[key][0])]
+
+    def _build_omission_authorization_element(self, omittable_groups):
+        obj = Element(ds_tag("Object"), attrib={"Id": OMISSION_AUTHORIZATION_OBJECT_ID}, nsmap=self.namespaces)
+        authorization = SubElement(
+            obj, om_tag("OmissionAuthorization"), nsmap={"om": OMISSION_AUTHORIZATION_NAMESPACE}
+        )
+        for group in omittable_groups:
+            group_el = SubElement(authorization, om_tag("OmittableGroup"))
+            for reference_id in group:
+                reference_el = SubElement(group_el, om_tag("Reference"))
+                reference_el.text = reference_id
+        return obj
 
     def _add_key_info(self, sig_root, signing_settings: SigningSettings):
         if self.sign_alg.name.startswith("HMAC_"):

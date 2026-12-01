@@ -1,6 +1,6 @@
 from base64 import b64encode
 from dataclasses import dataclass, replace
-from typing import List, Optional, Union
+from typing import IO, Callable, List, Mapping, Optional, Union
 
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, rsa, utils
@@ -15,6 +15,11 @@ from .algorithms import (
     SignatureConstructionMethod,
     SignatureMethod,
     digest_algorithm_implementations,
+)
+from .attachments import (
+    ATTACHMENTS_OBJECT_ID,
+    build_attachment_catalog,
+    validate_attachment_openers,
 )
 from .exceptions import InvalidInput
 from .processor import XMLSignatureProcessor
@@ -141,6 +146,7 @@ class XMLSigner(XMLSignatureProcessor):
         signature_properties: Optional[Union[_Element, List[_Element]]] = None,
         omittable_ids: Optional[List[str]] = None,
         exclude_c14n_transform_element: bool = False,
+        attachment_openers: Optional[Mapping[str, Callable[[], IO[bytes]]]] = None,
     ) -> _Element:
         """
         Sign the data and return the root element of the resulting XML tree.
@@ -207,6 +213,17 @@ class XMLSigner(XMLSignatureProcessor):
             all transforms including canonicalization are added to the Transforms element, and in most cases this
             is the correct approach. Only set this to True if you need to comply with a specification where the
             c14n algorithm is fixed, and the specification forbids mentioning the algorithm.
+        :param attachment_openers:
+            Sign the XML document together with a set of separately stored attachment files. Pass a non-empty mapping
+            of attachment names to zero-argument callables. Each callable is called exactly once per signing and must
+            return a binary file-like object that supports ``with`` (it may not be seekable). Names must be 1 to 64
+            characters long and consist of ASCII letters, digits, ".", "_" and "-", and must start with a letter or a
+            digit. The signature binds the whole XML document to the names and the original bytes of every attachment
+            (including empty files). The names and the lowercase-hexadecimal digest of the contents of every attachment
+            are recorded in an ``AttachmentCatalog`` element of an ``ds:Object`` covered by the signature itself.
+            Only the default enveloped construction method is supported. If ``None`` (the default), no attachments are
+            involved and signing behaves as before. Enveloped signature placeholders, ``reference_uri``,
+            ``signature_properties``, and ``omittable_ids`` cannot be combined with this parameter.
 
         :returns:
             A :class:`lxml.etree._Element` object representing the root of the XML tree containing the signature and
@@ -222,6 +239,17 @@ class XMLSigner(XMLSignatureProcessor):
 
         if omittable_ids is not None and self.construction_method != SignatureConstructionMethod.detached:
             raise InvalidInput("omittable_ids is only supported when method is set to detached")
+
+        if attachment_openers is not None:
+            if self.construction_method != SignatureConstructionMethod.enveloped:
+                raise InvalidInput("attachment_openers is only supported with the enveloped construction method")
+            if omittable_ids is not None:
+                raise InvalidInput("attachment_openers cannot be combined with omittable_ids")
+            if signature_properties is not None:
+                raise InvalidInput("attachment_openers cannot be combined with signature_properties")
+            if reference_uri is not None:
+                raise InvalidInput("attachment_openers cannot be combined with reference_uri")
+            attachment_openers = validate_attachment_openers(attachment_openers)
 
         if isinstance(cert, (str, bytes)):
             cert_chain = list(iterate_pem(cert))
@@ -249,6 +277,12 @@ class XMLSigner(XMLSignatureProcessor):
                 signing_settings.key = key
 
         sig_root, doc_root, c14n_inputs, references = self._unpack(data, input_references)
+
+        attachment_catalog = None
+        if attachment_openers is not None:
+            references, c14n_inputs, attachment_catalog = self._prepare_attachments(
+                doc_root, sig_root, attachment_openers
+            )
 
         omission_authorization_el = None
         if omittable_ids is not None:
@@ -322,7 +356,48 @@ class XMLSigner(XMLSignatureProcessor):
         if omission_authorization_el is not None:
             sig_root.append(omission_authorization_el)
 
+        if attachment_catalog is not None:
+            sig_root.append(attachment_catalog)
+            return doc_root
+
         return doc_root if self.construction_method == SignatureConstructionMethod.enveloped else sig_root
+
+    def _prepare_attachments(self, doc_root: _Element, sig_root: _Element, attachment_openers):
+        """
+        Build the signed attachment catalog for **doc_root**. Returns the references to be signed, which cover the
+        whole document and the catalog object, the canonicalization inputs, and the catalog element. The catalog is
+        covered by a reference on its own, canonicalized with exclusive canonicalization so that its canonical form
+        does not depend on the namespace context of the ancestors (which the enveloped transform excises).
+        """
+        if self._findall(doc_root, "Signature[@Id='placeholder']", xpath=".//"):
+            raise InvalidInput("Enveloped signature placeholders cannot be used when signing with attachments")
+        if doc_root.tag == ds_tag("Signature"):
+            raise InvalidInput("Cannot sign a signature document with attachments")
+        if sig_root.getparent() is not doc_root:
+            # _unpack did not append the signature (e.g. the document is a <ds:Signature> element itself).
+            raise InvalidInput("Cannot sign a signature document with attachments")
+        doc_id = doc_root.get("Id", doc_root.get("ID"))
+        if doc_id is not None and doc_id in (ATTACHMENTS_OBJECT_ID, OMISSION_AUTHORIZATION_OBJECT_ID):
+            raise InvalidInput(f"Document Id attribute value {doc_id!r} is reserved")
+        if doc_root.xpath(".//*[@Id=$attachment_id]", attachment_id=ATTACHMENTS_OBJECT_ID):
+            raise InvalidInput(f"Document contains an element with the reserved Id attribute {ATTACHMENTS_OBJECT_ID!r}")
+        document_uri = "#{}".format(doc_id) if doc_id is not None else ""
+
+        attachment_catalog = build_attachment_catalog(
+            attachment_openers, digest_alg=self.digest_alg, nsmap={"ds": namespaces.ds, **self.namespaces}
+        )
+        # The signature (still empty at this point) is already in the document. Canonicalize a copy of the document
+        # without it, mirroring the state in which the envelope transform excises the signature when verifying.
+        doc_root.remove(sig_root)
+        document_c14n_input = self.get_root(doc_root)
+        doc_root.append(sig_root)
+        catalog_reference = SignatureReference(
+            URI="#" + ATTACHMENTS_OBJECT_ID,
+            c14n_method=CanonicalizationMethod.EXCLUSIVE_XML_CANONICALIZATION_1_0,
+            inclusive_ns_prefixes=[],
+        )
+        references = [SignatureReference(URI=document_uri), catalog_reference]
+        return references, [document_c14n_input, attachment_catalog], attachment_catalog
 
     def _preprocess_reference_uri(self, reference_uris):
         if reference_uris is None:
@@ -420,9 +495,7 @@ class XMLSigner(XMLSignatureProcessor):
 
     def _build_omission_authorization_element(self, omittable_groups):
         obj = Element(ds_tag("Object"), attrib={"Id": OMISSION_AUTHORIZATION_OBJECT_ID}, nsmap=self.namespaces)
-        authorization = SubElement(
-            obj, om_tag("OmissionAuthorization"), nsmap={"om": OMISSION_AUTHORIZATION_NAMESPACE}
-        )
+        authorization = SubElement(obj, om_tag("OmissionAuthorization"), nsmap={"om": OMISSION_AUTHORIZATION_NAMESPACE})
         for group in omittable_groups:
             group_el = SubElement(authorization, om_tag("OmittableGroup"))
             for reference_id in group:

@@ -136,6 +136,51 @@ For detached signatures, the code above will use the ``Id`` or ``ID`` attribute 
 See the `API documentation <https://xml-security.github.io/signxml/#id5>`_ for more details.
 
 
+Signing and verifying documents with separate attachment files
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A document can be signed together with separately stored attachment files, so that the recipient can verify that the
+document and the attachments belong together before releasing the verified attachments to a downstream step. Pass a
+mapping of attachment names to zero-argument functions that return binary file-like objects (each is called exactly
+once, and the streams need not be seekable) to ``attachment_openers``:
+
+.. code-block:: python
+
+    from signxml import XMLSigner
+
+    files = {
+        "payload.bin": lambda: open("payload.bin", "rb"),
+        "manifest.xml": lambda: open("manifest.xml", "rb"),
+    }
+    signed_root = XMLSigner().sign(root, key=key, cert=cert, attachment_openers=files)
+
+The signature then covers the whole XML document and the names and original bytes of every attachment, including
+empty files. The names and their digests are recorded in an ``AttachmentCatalog`` element in a ``ds:Object`` inside the
+signature, protected by the signature value. Only the default enveloped method is supported.
+
+To verify and release the attachments, pass the same mapping along with an ``output_dir`` naming a directory that
+does not exist yet, whose parent directory does exist:
+
+.. code-block:: python
+
+    from signxml import XMLVerifier
+
+    verify_result = XMLVerifier().verify(
+        signed_root, x509_cert=cert, attachment_openers=files, output_dir="verified_attachments"
+    )
+    verify_result.signed_xml  # the verified XML document
+
+Verification first checks the signature and the document (including the catalog of attachment names and digests), then
+opens each attachment exactly once, hashing it in bounded chunks so that memory use does not grow with attachment
+size. The supplied names must exactly match the signed roster, otherwise ``InvalidSignature`` is raised. Once every
+attachment has been verified, the whole batch is published at once in ``output_dir`` under the original names; the
+returned ``VerifyResult`` is the one for the XML document. Attachments are read only through ``attachment_openers``;
+``uri_resolver`` is not involved. If ``output_dir`` already exists, or a concurrent call publishes to the same path
+first, ``FileExistsError`` is raised and the winning files are left untouched.
+
+When verifying with attachments, pass ``x509_cert``, ``cert_subject_name``, ``cert_resolver``, ``ca_pem_file``, or
+``hmac_key`` to establish trust explicitly (the default, which trusts any valid certificate, is not accepted).
+
+
 XML representation details: Configuring namespace prefixes and whitespace
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Some applications require a particular namespace prefix configuration - for example, a number of applications assume

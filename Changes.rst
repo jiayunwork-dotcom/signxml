@@ -1,6 +1,16 @@
 Changes for v4.3.0 (unreleased)
 ===============================
 
+- Add support for signing and verifying documents together with separately
+  stored attachment files. ``XMLSigner.sign()`` accepts an
+  ``attachment_openers`` mapping of names to zero-argument callables returning
+  binary streams; the signature covers the whole XML document and the names
+  and bytes of every attachment. ``XMLVerifier.verify()`` accepts
+  ``attachment_openers`` together with an ``output_dir`` to verify the
+  signature, the document, and every attachment, then atomically publish the
+  verified attachments under their original names. The new parameters default
+  to ``None``; signing and verification without attachments are unchanged.
+
 - Add support for partial delivery of signed documents. ``XMLSigner.sign()``
   now accepts an ``omittable_ids`` parameter (detached method only) that
   records, inside the signature and protected by it, which references may be

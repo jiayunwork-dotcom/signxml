@@ -1,12 +1,16 @@
+import os
+import shutil
+import tempfile
 from base64 import b64decode
 from dataclasses import dataclass, replace
-from typing import Callable, FrozenSet, List, Optional, Tuple, Union
+from typing import IO, Callable, FrozenSet, List, Mapping, Optional, Tuple, Union
 from warnings import warn
 
 import cryptography.exceptions
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, rsa, utils
 from cryptography.hazmat.primitives.asymmetric.padding import MGF1, PSS, AsymmetricPadding, PKCS1v15
+from cryptography.hazmat.primitives.hashes import Hash
 from cryptography.hazmat.primitives.hmac import HMAC
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_der_public_key
 from lxml import etree
@@ -17,6 +21,12 @@ from .algorithms import (
     SignatureConstructionMethod,
     SignatureMethod,
     digest_algorithm_implementations,
+)
+from .attachments import (
+    ATTACHMENTS_OBJECT_ID,
+    ATTACHMENT_READ_CHUNK_SIZE,
+    parse_attachment_catalog,
+    validate_attachment_openers,
 )
 from .exceptions import InvalidCertificate, InvalidDigest, InvalidInput, InvalidSignature, SignXMLException
 from .processor import XMLSignatureProcessor
@@ -312,6 +322,8 @@ class XMLVerifier(XMLSignatureProcessor):
         id_attribute: Optional[str] = None,
         expect_config: SignatureConfiguration = SignatureConfiguration(),
         allow_omissions: bool = False,
+        attachment_openers: Optional[Mapping[str, Callable[[], IO[bytes]]]] = None,
+        output_dir: Optional[Union[str, "os.PathLike[str]"]] = None,
         **deprecated_kwargs,
     ) -> Union[VerifyResult, List[VerifyResult]]:
         """
@@ -400,12 +412,58 @@ class XMLVerifier(XMLSignatureProcessor):
             signature, missing or invalid authorization, or violated group rules) raises
             :class:`signxml.exceptions.InvalidSignature` and no partial results are returned. If ``False`` (the
             default), verification behaves as before and all references must be present.
+        :param attachment_openers:
+            Verify a signature that covers the XML document together with separately stored attachment files. Pass a
+            non-empty mapping of attachment names to zero-argument callables, using the same names as were used when
+            signing. Each callable is called exactly once per verification and must return a binary file-like object
+            that supports ``with`` (it may not be seekable). The supplied names must exactly match the attachment
+            roster recorded in the signature, otherwise :class:`signxml.exceptions.InvalidSignature` is raised.
+            Attachments are only read through this mapping; ``uri_resolver`` is not involved. When this parameter is
+            set, **x509_cert**, **cert_subject_name**, **cert_resolver**, **ca_pem_file**, or **hmac_key** must be
+            supplied so that the signer is trusted explicitly. ``output_dir`` must be set as well: verified
+            attachments are published there under their original names (which are validated against the signature
+            roster and cannot be absolute or contain path separators), and the returned value is the
+            :class:`VerifyResult` for the XML document. If ``output_dir`` already exists, or if another call
+            publishes a directory of the same name first, :class:`FileExistsError` is raised and the winning
+            files are left untouched. Verification requires the signature to carry a reference to the document and a
+            reference to the attachment catalog, and the default ``expect_references`` setting of 1 is interpreted as
+            "any number" so that such signatures verify out of the box. If ``None`` (the default), verification behaves
+            as before and no attachments are involved.
+        :param output_dir:
+            Directory in which to publish the verified attachments. Must be a path to a new directory whose parent
+            already exists. The directory only becomes visible after every attachment has been verified; it is created
+            atomically, so a concurrent call attempting to publish to the same path fails with
+            :class:`FileExistsError`. Only used when ``attachment_openers`` is set. Streaming or filesystem I/O
+            failures are raised as :class:`OSError`, and any temporary files created by the failed call are removed.
         :param deprecated_kwargs:
             Direct application of the parameters **require_x509**, **expect_references**, and
             **ignore_ambiguous_key_info** is deprecated. Use **expect_config** instead.
 
         :raises: :class:`signxml.exceptions.InvalidSignature`
         """
+        if attachment_openers is not None or output_dir is not None:
+            if attachment_openers is not None and output_dir is not None:
+                return self._verify_with_attachments(
+                    data,
+                    attachment_openers=attachment_openers,
+                    output_dir=output_dir,
+                    x509_cert=x509_cert,
+                    cert_subject_name=cert_subject_name,
+                    cert_resolver=cert_resolver,
+                    ca_pem_file=ca_pem_file,
+                    hmac_key=hmac_key,
+                    validate_schema=validate_schema,
+                    parser=parser,
+                    id_attribute=id_attribute,
+                    expect_config=expect_config,
+                    allow_omissions=allow_omissions,
+                    **deprecated_kwargs,
+                )
+            elif attachment_openers is not None:
+                raise InvalidSignature("output_dir is required when verifying with attachment_openers")
+            else:
+                raise InvalidSignature("attachment_openers is required when output_dir is set")
+
         self.hmac_key = hmac_key
         if hmac_key is not None:
             if expect_config.signature_methods == SignatureConfiguration().signature_methods:  # default value
@@ -569,6 +627,202 @@ class XMLVerifier(XMLSignatureProcessor):
             else verify_results
         )
 
+    def _verify_with_attachments(
+        self,
+        data,
+        *,
+        attachment_openers,
+        output_dir,
+        x509_cert,
+        cert_subject_name,
+        cert_resolver,
+        ca_pem_file,
+        hmac_key,
+        validate_schema,
+        parser,
+        id_attribute,
+        expect_config,
+        allow_omissions,
+        **deprecated_kwargs,
+    ) -> VerifyResult:
+        """
+        Verify a signature that covers the document and its attachments, then publish the verified attachments to a
+        new directory at **output_dir** using their original names.
+        """
+        try:
+            output_dir = os.path.abspath(os.fspath(output_dir))
+        except TypeError:
+            raise InvalidInput("output_dir must be a path")
+        parent_dir = os.path.dirname(output_dir)
+        if not os.path.isdir(parent_dir):
+            raise InvalidInput(f"Parent directory of output_dir does not exist: {parent_dir}")
+        if os.path.lexists(output_dir):
+            raise FileExistsError(f"Output directory already exists: {output_dir}")
+        if allow_omissions:
+            raise InvalidInput("attachment_openers cannot be combined with allow_omissions")
+
+        attachment_openers = validate_attachment_openers(attachment_openers)
+
+        self.hmac_key = hmac_key
+        self.config = expect_config
+        if hmac_key is not None:
+            if expect_config.signature_methods == SignatureConfiguration().signature_methods:  # default value
+                self.config = replace(
+                    self.config,
+                    signature_methods=frozenset(sm for sm in SignatureMethod if sm.name.startswith("HMAC")),
+                )
+            elif any(not sm.name.startswith("HMAC") for sm in expect_config.signature_methods):
+                raise InvalidInput("When hmac_key is set, all expected signature methods must use HMAC")
+            if x509_cert is None:
+                self.config = replace(self.config, require_x509=False)
+        elif x509_cert is None and cert_subject_name is None and cert_resolver is None and ca_pem_file is None:
+            raise InvalidSignature(
+                "Verifying with attachments requires an explicit trust setting: pass x509_cert, "
+                "cert_subject_name, cert_resolver, or ca_pem_file (or hmac_key with HMAC signatures)"
+            )
+        if deprecated_kwargs:
+            self.config = replace(self.config, **deprecated_kwargs)
+        self._parser = parser
+
+        if x509_cert or cert_resolver:
+            self.config = replace(self.config, require_x509=True)
+
+        if x509_cert and str(type(x509_cert)) == "<class 'OpenSSL.crypto.X509'>":
+            warn(
+                "SignXML received a PyOpenSSL object as x509_cert input. Please pass a Cryptography.X509 object instead.",
+                DeprecationWarning,
+            )
+            x509_cert = x509_cert.to_cryptography()  # type: ignore[union-attr]
+
+        self.x509_cert = x509_cert
+
+        if id_attribute is not None:
+            self.id_attributes = (id_attribute,)
+
+        # Verify the signature and the document, including the digest of the attachment catalog.
+        if (
+            type(self.config.expect_references) is int
+            and self.config.expect_references == SignatureConfiguration().expect_references
+        ):
+            self.config = replace(self.config, expect_references=2)
+        result = XMLVerifier.verify(
+            self,
+            data,
+            x509_cert=x509_cert,
+            cert_subject_name=cert_subject_name,
+            cert_resolver=cert_resolver,
+            ca_pem_file=ca_pem_file,
+            hmac_key=hmac_key,
+            validate_schema=validate_schema,
+            parser=parser,
+            uri_resolver=None,
+            id_attribute=id_attribute,
+            expect_config=self.config,
+        )
+        catalog_result, document_result = self._split_attachment_results(result)
+        catalog_object = self._find_attachment_catalog_object(catalog_result)
+        roster = parse_attachment_catalog(catalog_object)
+        if set(roster) != set(attachment_openers):
+            raise InvalidSignature(
+                "The set of supplied attachments does not match the attachment roster in the signature"
+            )
+        self._publish_attachments(attachment_openers, roster, output_dir)
+        return document_result
+
+    @staticmethod
+    def _split_attachment_results(result):
+        """
+        Split the verification results of an attachment-carrying signature into the catalog result and the document
+        result. Results are ordered as the references in SignedInfo, so the mapping is established via
+        ``signature_xml``, which is the same object for every result of the signature.
+        """
+        results = result if isinstance(result, list) else [result]
+        signature = results[0].signature_xml
+        references = signature.findall("ds:SignedInfo/ds:Reference", namespaces=namespaces)
+        if len(references) != len(results):
+            raise InvalidSignature("Attachment signatures must carry exactly one reference per verified result")
+        catalog_result = document_result = None
+        for reference, verify_result in zip(references, results):
+            if reference.get("URI") == "#" + ATTACHMENTS_OBJECT_ID:
+                if catalog_result is not None:
+                    raise InvalidSignature("Signature carries more than one attachment catalog reference")
+                catalog_result = verify_result
+            elif document_result is None:
+                document_result = verify_result
+            else:
+                raise InvalidSignature("Attachment signatures must carry exactly one reference to the document")
+        if catalog_result is None:
+            raise InvalidSignature("The signature carries no reference to the attachment catalog")
+        if document_result is None:
+            raise InvalidSignature("The signature carries no reference to the XML document")
+        return catalog_result, document_result
+
+    def _find_attachment_catalog_object(self, result):
+        """
+        Locate the attachment catalog object in the verified catalog result, or raise
+        :class:`signxml.exceptions.InvalidSignature` if it is missing.
+        """
+        if result.signed_xml is None:
+            raise InvalidSignature("The signature carries no attachment catalog")
+        if result.signed_xml.tag == ds_tag("Object") and result.signed_xml.get("Id") == ATTACHMENTS_OBJECT_ID:
+            return result.signed_xml
+        if result.signed_xml.tag == "{urn:signxml:attachments}AttachmentCatalog":
+            raise InvalidSignature("Attachment catalog must be covered by a reference to its ds:Object element")
+        for obj in result.signed_xml.findall(".//ds:Object", namespaces=namespaces):
+            if obj.get("Id") == ATTACHMENTS_OBJECT_ID:
+                return obj
+        raise InvalidSignature("The signature carries no attachment catalog")
+
+    def _publish_attachments(self, attachment_openers, roster, output_dir):
+        """
+        Open every attachment exactly once, verifying its digest (and size, if recorded) while spooling its bytes into
+        a private staging directory, then atomically publish the staging directory at **output_dir**. On success the
+        published files are exactly the supplied attachments, under their original names. On any failure, including a
+        verification failure or a concurrent call winning the race to publish the same path, the staging directory is
+        removed and no output is published by this call.
+        """
+        staging_dir = tempfile.mkdtemp(dir=os.path.dirname(output_dir), prefix=".signxml-attachments-")
+        try:
+            for name in sorted(roster):
+                digest_alg, expected_digest, expected_size = roster[name]
+                staged_path = os.path.join(staging_dir, name)
+                try:
+                    with attachment_openers[name]() as stream, open(staged_path, "xb") as sink:
+                        hasher = Hash(algorithm=digest_algorithm_implementations[digest_alg]())
+                        size = 0
+                        while True:
+                            data = stream.read(ATTACHMENT_READ_CHUNK_SIZE)
+                            if data == b"":
+                                break
+                            if not isinstance(data, (bytes, bytearray)):
+                                raise OSError(f"Attachment stream for {name!r} did not return binary data")
+                            size += len(data)
+                            hasher.update(data)
+                            sink.write(data)
+                except OSError:
+                    raise
+                except Exception as e:
+                    raise InvalidSignature(f"Unable to read attachment {name!r}: {e}") from e
+                if expected_size is not None and size != expected_size:
+                    raise InvalidSignature(f"Size mismatch for attachment {name!r}")
+                if hasher.finalize() != expected_digest:
+                    raise InvalidSignature(f"Digest mismatch for attachment {name!r}")
+            try:
+                # os.rename fails if the destination exists, which makes publication atomic: exactly one concurrent
+                # caller can win, and the winner's directory is never modified by the losers.
+                os.rename(staging_dir, output_dir)
+            except FileExistsError:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                raise
+            except OSError as e:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                if os.path.lexists(output_dir):
+                    raise FileExistsError(f"Output directory already exists: {output_dir}") from e
+                raise
+        except BaseException:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+
     def _verify_references_with_omissions(
         self,
         references,
@@ -588,9 +842,7 @@ class XMLVerifier(XMLSignatureProcessor):
         authorizations = [(i, r) for i, r in indexed_references if r.get("URI") == authorization_uri]
         business_references = [(i, r) for i, r in indexed_references if r.get("URI") != authorization_uri]
         if len(authorizations) == 0:
-            raise InvalidSignature(
-                "allow_omissions is set, but the signature carries no omission authorization"
-            )
+            raise InvalidSignature("allow_omissions is set, but the signature carries no omission authorization")
         if len(authorizations) > 1:
             raise InvalidSignature("Signature carries more than one omission authorization")
 
@@ -639,8 +891,7 @@ class XMLVerifier(XMLSignatureProcessor):
         for reference_id in absent_ids:
             if reference_id not in id_to_group:
                 raise InvalidSignature(
-                    f"Reference {reference_id} is missing from the document, "
-                    "but is not authorized to be omitted"
+                    f"Reference {reference_id} is missing from the document, but is not authorized to be omitted"
                 )
         for group in omittable_groups:
             missing = [reference_id for reference_id in group if reference_id in absent_ids]
@@ -706,9 +957,7 @@ class XMLVerifier(XMLSignatureProcessor):
                 if not reference_id:
                     raise InvalidSignature("Omission authorization contains an invalid reference entry")
                 if reference_id in seen:
-                    raise InvalidSignature(
-                        f"Omission authorization lists reference id {reference_id!r} more than once"
-                    )
+                    raise InvalidSignature(f"Omission authorization lists reference id {reference_id!r} more than once")
                 seen.add(reference_id)
                 group.append(reference_id)
             if len(group) == 0:

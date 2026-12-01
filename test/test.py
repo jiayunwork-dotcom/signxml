@@ -3,8 +3,10 @@
 import itertools
 import os
 import re
+import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from base64 import b64decode, b64encode
 from concurrent.futures import ThreadPoolExecutor
@@ -875,9 +877,7 @@ class TestPartialDelivery(unittest.TestCase, LoadExampleKeys):
 
     def test_omittable_ids_empty_list_means_all_mandatory(self):
         doc = self.load_example_doc_with_ids()
-        signed_document = self.sign_and_publish(
-            doc, ["#Liechtenstein", "#Singapore", "#Panama"], omittable_ids=[]
-        )
+        signed_document = self.sign_and_publish(doc, ["#Liechtenstein", "#Singapore", "#Panama"], omittable_ids=[])
         # The authorization object is emitted even when no omissions are authorized
         sig = etree.fromstring(signed_document).find("{http://www.w3.org/2000/09/xmldsig#}Signature")
         self.assertIsNotNone(sig.find("{http://www.w3.org/2000/09/xmldsig#}Object"))
@@ -954,9 +954,7 @@ class TestPartialDelivery(unittest.TestCase, LoadExampleKeys):
 
     def test_omission_authorization_is_signature_protected(self):
         doc = self.load_example_doc_with_ids()
-        signed_document = self.sign_and_publish(
-            doc, ["#Liechtenstein", "#Singapore"], omittable_ids=["Singapore"]
-        )
+        signed_document = self.sign_and_publish(doc, ["#Liechtenstein", "#Singapore"], omittable_ids=["Singapore"])
         # Tampering with the authorization content invalidates its reference digest
         tampered = etree.fromstring(signed_document)
         ns = "{https://github.com/XML-Security/signxml/omissions}"
@@ -1001,9 +999,7 @@ class TestPartialDelivery(unittest.TestCase, LoadExampleKeys):
 
     def test_allow_omissions_defaults_to_false_and_old_usage_is_unchanged(self):
         doc = self.load_example_doc_with_ids()
-        signed_document = self.sign_and_publish(
-            doc, ["#Liechtenstein", "#Singapore"], omittable_ids=["Singapore"]
-        )
+        signed_document = self.sign_and_publish(doc, ["#Liechtenstein", "#Singapore"], omittable_ids=["Singapore"])
         # Without allow_omissions, all references (including the authorization) must be present
         results = XMLVerifier().verify(
             signed_document, x509_cert=self.cert, expect_config=SignatureConfiguration(expect_references=3)
@@ -1054,6 +1050,243 @@ class TestPartialDelivery(unittest.TestCase, LoadExampleKeys):
         # omittable_ids=None (the default) emits no authorization and signs as before
         signature = sign(omittable_ids=None)
         self.assertIsNone(signature.find("{http://www.w3.org/2000/09/xmldsig#}Object"))
+
+
+class TestAttachments(unittest.TestCase, LoadExampleKeys):
+    """
+    Tests for signing documents together with separately stored attachments:
+    XMLSigner(...).sign(..., attachment_openers=...) and XMLVerifier().verify(..., attachment_openers=..., output_dir=...).
+    """
+
+    def setUp(self):
+        self.cert, self.key = self.load_example_keys()
+        self.dest_root = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.dest_root, ignore_errors=True)
+
+    def load_doc(self):
+        return etree.parse(os.path.join(os.path.dirname(__file__), "example.xml")).getroot()
+
+    def new_dest(self):
+        return os.path.join(self.dest_root, "out-" + next(tempfile._get_candidate_names()))
+
+    @staticmethod
+    def make_openers(mapping, opened=None):
+        def make_opener(name, data):
+            def opener():
+                if opened is not None:
+                    opened[name] = opened.get(name, 0) + 1
+                return NonSeekableStream(data)
+
+            return opener
+
+        return {name: make_opener(name, data) for name, data in mapping.items()}
+
+    def sign(self, doc=None, files=None):
+        if doc is None:
+            doc = self.load_doc()
+        return XMLSigner().sign(doc, key=self.key, cert=self.cert, attachment_openers=files)
+
+    def verify(self, signed, files, dest, **kwargs):
+        kwargs.setdefault("x509_cert", self.cert)
+        return XMLVerifier().verify(signed, attachment_openers=files, output_dir=dest, **kwargs)
+
+    def test_roundtrip(self):
+        payloads = {"a.txt": b"hello", "empty.bin": b"", "nested_dir_like.name": b"<x/>"}
+        sign_opened, verify_opened = {}, {}
+        signed = etree.tostring(self.sign(files=self.make_openers(payloads, sign_opened)))
+        dest = self.new_dest()
+        result = self.verify(signed, self.make_openers(payloads, verify_opened), dest)
+        self.assertEqual(sign_opened, {name: 1 for name in payloads})
+        self.assertEqual(verify_opened, {name: 1 for name in payloads})
+        self.assertEqual(sorted(os.listdir(dest)), sorted(payloads))
+        for name, data in payloads.items():
+            with open(os.path.join(dest, name), "rb") as fh:
+                self.assertEqual(fh.read(), data)
+        self.assertEqual(result.signed_xml.tag, "data")
+        self.assertIsNone(result.signed_xml.find(".//{http://www.w3.org/2000/09/xmldsig#}Signature"))
+
+    def test_uri_resolver_is_not_used_for_attachments(self):
+        files = self.make_openers({"a.txt": b"hello"})
+
+        def resolver(uri):
+            raise AssertionError("uri_resolver must not be used")
+
+        signed = etree.tostring(self.sign(files=files))
+        self.verify(signed, files, self.new_dest(), uri_resolver=resolver)
+
+    def test_existing_output_dir(self):
+        files = self.make_openers({"a.txt": b"hello"})
+        signed = etree.tostring(self.sign(files=files))
+        dest = self.new_dest()
+        self.verify(signed, files, dest)
+        with self.assertRaises(FileExistsError):
+            self.verify(signed, files, dest)
+        self.assertEqual(sorted(os.listdir(dest)), ["a.txt"])
+
+    def test_concurrent_publication(self):
+        files = self.make_openers({"a.txt": b"hello"})
+        signed = etree.tostring(self.sign(files=files))
+        dest = self.new_dest()
+        outcomes = []
+
+        def worker():
+            try:
+                self.verify(signed, files, dest)
+                outcomes.append("ok")
+            except FileExistsError:
+                outcomes.append("exists")
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(outcomes.count("ok"), 1)
+        self.assertEqual(outcomes.count("exists"), 7)
+        self.assertEqual(sorted(os.listdir(dest)), ["a.txt"])
+        self.assertEqual([name for name in os.listdir(self.dest_root) if name.startswith(".")], [])
+
+    def test_mismatched_attachment_inputs(self):
+        files = self.make_openers({"a.txt": b"hello", "b.txt": b"world"})
+        signed = etree.tostring(self.sign(files=files))
+        with self.assertRaises(InvalidSignature):  # missing name
+            self.verify(signed, self.make_openers({"a.txt": b"hello"}), self.new_dest())
+        with self.assertRaises(InvalidSignature):  # extra name
+            self.verify(
+                signed, self.make_openers({**{"a.txt": b"hello", "b.txt": b"world", "c.txt": b"!"}}), self.new_dest()
+            )
+        with self.assertRaises(InvalidSignature):  # tampered content
+            self.verify(signed, self.make_openers({"a.txt": b"hello", "b.txt": b"WRONG"}), self.new_dest())
+        self.assertFalse(any(os.scandir(self.dest_root)))
+
+    def test_tampered_catalog_fails_verification(self):
+        files = self.make_openers({"a.txt": b"hello"})
+        signed = etree.fromstring(etree.tostring(self.sign(files=files)))
+        digest_value = signed.find(
+            ".//at:Attachment/ds:DigestValue", namespaces={"at": "urn:signxml:attachments", "ds": namespaces.ds}
+        )
+        digest_value.text = "AAAA"
+        with self.assertRaises(InvalidSignature):
+            self.verify(etree.tostring(signed), files, self.new_dest())
+
+    def test_tampered_document_fails_verification(self):
+        files = self.make_openers({"a.txt": b"hello"})
+        signed = etree.fromstring(etree.tostring(self.sign(files=files)))
+        signed.find("country/rank").text = "999"
+        with self.assertRaises(InvalidSignature):
+            self.verify(etree.tostring(signed), files, self.new_dest())
+
+    def test_io_errors_are_os_errors_and_clean_up(self):
+        files = self.make_openers({"a.txt": b"hello"})
+        signed = etree.tostring(self.sign(files=files))
+
+        class FailingStream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def read(self, n=-1):
+                raise OSError("I/O failure")
+
+        dest = self.new_dest()
+        with self.assertRaises(OSError):
+            self.verify(signed, {"a.txt": FailingStream}, dest)
+        self.assertFalse(os.path.exists(dest))
+        self.assertEqual([name for name in os.listdir(self.dest_root) if name.startswith(".")], [])
+
+    def test_invalid_inputs(self):
+        good = self.make_openers({"a.txt": b"hello"})
+        doc = self.load_doc()
+        for name in ("", "a" * 65, "a/b", "a b", ".a", "-a", "_a", "attachmentä"):
+            with self.assertRaises(InvalidInput):
+                self.sign(doc=doc, files={name: good["a.txt"]})
+        with self.assertRaises(InvalidInput):
+            self.sign(doc=doc, files={})
+        with self.assertRaises(InvalidInput):
+            self.sign(doc=doc, files={"a.txt": b"not callable"})
+        for method in (methods.detached, methods.enveloping):
+            with self.assertRaises(InvalidInput):
+                XMLSigner(method=method).sign(doc, key=self.key, cert=self.cert, attachment_openers=good)
+        with self.assertRaises(InvalidSignature):
+            self.verify(etree.tostring(self.sign(files=good)), good, self.new_dest(), x509_cert=None)
+        with self.assertRaises(InvalidSignature):
+            XMLVerifier().verify(
+                etree.tostring(self.sign(files=good)), attachment_openers=good, output_dir=self.new_dest()
+            )
+        with self.assertRaises(InvalidSignature):
+            XMLVerifier().verify(etree.tostring(self.sign(files=good)), x509_cert=self.cert, attachment_openers=good)
+        with self.assertRaises(InvalidSignature):
+            XMLVerifier().verify(etree.tostring(self.sign(files=good)), x509_cert=self.cert, output_dir=self.new_dest())
+
+    def test_missing_parent_directory(self):
+        files = self.make_openers({"a.txt": b"hello"})
+        signed = etree.tostring(self.sign(files=files))
+        parent = os.path.join(self.dest_root, "does-not-exist")
+        with self.assertRaises(InvalidInput):
+            self.verify(signed, files, os.path.join(parent, "out"))
+
+    def test_attachments_none_behaves_as_before(self):
+        signed = XMLSigner().sign(self.load_doc(), key=self.key, cert=self.cert)
+        self.assertIsInstance(XMLVerifier().verify(etree.tostring(signed), x509_cert=self.cert), VerifyResult)
+
+
+class NonSeekableStream:
+    """A binary stream that supports ``with`` and bounded reads, but cannot seek."""
+
+    def __init__(self, data, max_chunk=1024):
+        self._data = data
+        self._position = 0
+        self._max_chunk = max_chunk
+        self.read_sizes = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def read(self, n=-1):
+        self.read_sizes.append(n)
+        chunk_size = self._max_chunk if n is None or n < 0 else min(n, self._max_chunk)
+        chunk = self._data[self._position : self._position + chunk_size]
+        self._position += len(chunk)
+        return chunk
+
+
+class TestAttachmentsStreaming(unittest.TestCase, LoadExampleKeys):
+    def setUp(self):
+        self.cert, self.key = self.load_example_keys()
+        self.dest_root = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.dest_root, ignore_errors=True)
+
+    def test_bounded_reads_and_zero_byte_files(self):
+        data = os.urandom(300_000)
+        streams = {}
+
+        def opener_for(name, payload):
+            def opener():
+                stream = NonSeekableStream(payload, max_chunk=10_000)
+                streams[name] = stream
+                return stream
+
+            return opener
+
+        files = {"big.bin": opener_for("big.bin", data), "empty.bin": opener_for("empty.bin", b"")}
+        doc = etree.parse(os.path.join(os.path.dirname(__file__), "example.xml")).getroot()
+        signed = etree.tostring(XMLSigner().sign(doc, key=self.key, cert=self.cert, attachment_openers=files))
+        self.assertEqual(set(streams["big.bin"].read_sizes), {65536})
+        dest = os.path.join(self.dest_root, "out")
+        XMLVerifier().verify(signed, x509_cert=self.cert, attachment_openers=files, output_dir=dest)
+        self.assertEqual(set(streams["big.bin"].read_sizes), {65536})
+        with open(os.path.join(dest, "big.bin"), "rb") as fh:
+            self.assertEqual(fh.read(), data)
+        self.assertEqual(os.path.getsize(os.path.join(dest, "empty.bin")), 0)
 
 
 class TestXAdES(unittest.TestCase, LoadExampleKeys):

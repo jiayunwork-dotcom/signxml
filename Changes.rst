@@ -1,6 +1,21 @@
 Changes for v4.3.0 (unreleased)
 ===============================
 
+- Fix automatic X.509 signer certificate selection so the order of
+  ``X509Certificate`` elements (and certificates returned by ``cert_resolver``)
+  no longer matters. Every distinct DER certificate is now evaluated as a
+  candidate leaf: it must chain to the call's trust roots (with the root PEM
+  bytes and verification time pinned at the start of the call) and its public
+  key must verify ``SignedInfo``. Byte-identical DER certificates are
+  deduplicated; multiple trusted signers raise ``InvalidCertificate`` and a
+  trusted leaf whose key does not verify the signature raises
+  ``InvalidSignature``. ``VerifyResult`` now carries ``signature_cert`` with the
+  selected certificate's DER bytes (``None`` for explicit ``x509_cert`` or
+  non-X.509 signatures). Reference resolution and digest checks run only after
+  the unique signer and KeyValue check, and each ``verify()`` call uses isolated
+  state so reentrant verification via ``uri_resolver`` cannot disturb the outer
+  call.
+
 - Add support for partial delivery of signed documents. ``XMLSigner.sign()``
   now accepts an ``omittable_ids`` parameter (detached method only) that
   records, inside the signature and protected by it, which references may be

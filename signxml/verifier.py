@@ -1,5 +1,7 @@
 from base64 import b64decode
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from typing import Callable, FrozenSet, List, Optional, Tuple, Union
 from warnings import warn
 
@@ -31,6 +33,8 @@ from .util import (
     namespaces,
     om_tag,
 )
+
+_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -120,6 +124,11 @@ class VerifyResult:
 
     signature_key: bytes
     "The cryptographic key that was used to verify the signature, in PEM format (for asymmetric keys) or raw secret bytes (for HMAC keys)"
+
+    signature_cert: Optional[bytes] = None
+    "The DER-encoded bytes of the X.509 certificate automatically selected from the signature's certificate pool as the "
+    "unique signer. ``None`` when an explicit ``x509_cert`` was supplied or the signature does not use X.509 "
+    "certificates (e.g. HMAC or a bare KeyValue key)."
 
 
 class XMLVerifier(XMLSignatureProcessor):
@@ -262,6 +271,162 @@ class XMLVerifier(XMLSignatureProcessor):
     def get_cert_chain_verifier(self, ca_pem_file):
         return X509CertChainVerifier(ca_pem_file=ca_pem_file)
 
+    @contextmanager
+    def _verify_call_scope(self, id_attribute: Optional[str]):
+        """
+        Bind the per-call state of this verifier instance for the duration of one ``verify()`` call.
+
+        ``XMLVerifier`` instances are reusable, and a ``uri_resolver`` callback may invoke ``verify()`` on the
+        same instance reentrantly (e.g. to verify another file referenced by the outer signature). Saving and
+        restoring the instance state here guarantees that a nested call -- even one that fails -- cannot leave
+        the outer call with the nested configuration, key, parser or id-attribute settings. Trust roots and the
+        verification time are pinned as locals of each individual call instead of being stored on the instance.
+        """
+        per_call_attrs = ("config", "hmac_key", "x509_cert", "_parser", "id_attributes")
+        saved_state = {name: self.__dict__.get(name, _UNSET) for name in per_call_attrs}
+        self.id_attributes = (
+            (id_attribute,) if id_attribute is not None else XMLSignatureProcessor.id_attributes
+        )
+        try:
+            yield
+        finally:
+            for name, previous in saved_state.items():
+                if previous is _UNSET:
+                    self.__dict__.pop(name, None)
+                else:
+                    self.__dict__[name] = previous
+
+    def _build_call_cert_chain_verifier(self, ca_pem_file, verification_time: datetime):
+        cert_chain_verifier = self.get_cert_chain_verifier(ca_pem_file=ca_pem_file)
+        # The chain verifier snapshots the trust-root PEM bytes in its constructor, so rewriting
+        # ca_pem_file during this call cannot change the roots. Pin the call's verification time
+        # unless a subclass hook already fixed one (e.g. the year-pinned test verifier).
+        if getattr(cert_chain_verifier, "verification_time", None) is None:
+            cert_chain_verifier.verification_time = verification_time
+        return cert_chain_verifier
+
+    def _gather_signing_candidates(
+        self, x509_data: etree._Element, cert_resolver: Optional[Callable]
+    ) -> List[Tuple[bytes, x509.Certificate]]:
+        """
+        Collect the unordered pool of candidate certificates for automatic signer selection.
+
+        Embedded ``X509Certificate`` elements take precedence. When the signature only carries
+        ``X509IssuerSerial``/``X509Digest`` references, the pool comes from the ``cert_resolver`` callback and
+        is handled by the same selection rules. Certificates are deduplicated by their DER encoding so that
+        byte-identical certificates (including repeated XML elements) count exactly once.
+        """
+        cert_nodes = self._findall(x509_data, "X509Certificate")
+        if cert_nodes:
+            certificates = [
+                x509.load_pem_x509_certificate(add_pem_header(cert_node.text)) for cert_node in cert_nodes
+            ]
+        else:
+            x509_iss = x509_data.find("ds:X509IssuerSerial/ds:X509IssuerName", namespaces=namespaces)
+            x509_sn = x509_data.find("ds:X509IssuerSerial/ds:X509SerialNumber", namespaces=namespaces)
+            x509_digest = x509_data.find("dsig11:X509Digest", namespaces=namespaces)
+            if cert_resolver and any(i is not None for i in (x509_iss, x509_sn, x509_digest)):
+                cert_chain = cert_resolver(
+                    x509_issuer_name=x509_iss.text if x509_iss is not None else None,
+                    x509_serial_number=x509_sn.text if x509_sn is not None else None,
+                    x509_digest=x509_digest.text if x509_digest is not None else None,
+                )
+                if len(cert_chain) == 0:
+                    raise InvalidCertificate("No certificate found for given X509 data")
+                if not all(isinstance(cert, x509.Certificate) for cert in cert_chain):
+                    certificates = [
+                        x509.load_pem_x509_certificate(add_pem_header(cert)) for cert in cert_chain
+                    ]
+                else:
+                    certificates = list(cert_chain)
+            else:
+                msg = "Expected to find an X509Certificate element in the signature"
+                msg += " (X509SubjectName, X509SKI are not supported)"
+                raise InvalidInput(msg)
+
+        candidates: List[Tuple[bytes, x509.Certificate]] = []
+        seen_der: set = set()
+        for certificate in certificates:
+            der = certificate.public_bytes(Encoding.DER)
+            if der in seen_der:
+                continue
+            seen_der.add(der)
+            candidates.append((der, certificate))
+        return candidates
+
+    def _select_signing_certificate(
+        self,
+        *,
+        candidates: List[Tuple[bytes, x509.Certificate]],
+        signed_info_c14n: bytes,
+        raw_signature: bytes,
+        signature_alg: SignatureMethod,
+        cert_chain_verifier: X509CertChainVerifier,
+    ) -> Tuple[bytes, x509.Certificate, bytes, Union[bytes, dsa.DSAPublicKey, rsa.RSAPublicKey, ec.EllipticCurvePublicKey]]:
+        """
+        Select the unique certificate that is both a trusted leaf for this call's trust roots and able to
+        verify the SignedInfo signature with its own public key.
+
+        The candidate pool has no implied ordering; every distinct DER certificate is tried as a leaf with
+        all other pool certificates available as chain intermediates. A certificate with several trusted paths
+        remains one candidate, while two reissued certificates with the same public key but distinct DER are
+        distinct candidates.
+
+        Raises :class:`~signxml.exceptions.InvalidCertificate` when there is no trusted leaf or more than one
+        signer, and :class:`~signxml.exceptions.InvalidSignature` when trusted leaves exist but none verifies
+        the SignedInfo signature.
+        """
+        trusted_candidates: List[Tuple[bytes, x509.Certificate]] = []
+        chain_errors: List[Exception] = []
+        for der, certificate in candidates:
+            intermediates = [
+                other_cert for other_der, other_cert in candidates if other_der != der
+            ]
+            try:
+                cert_chain_verifier.verify_leaf(certificate, intermediates)
+            except InvalidCertificate as exc:
+                chain_errors.append(exc)
+                continue
+            trusted_candidates.append((der, certificate))
+
+        if not trusted_candidates:
+            detail = f" First chain validation error: {chain_errors[0]}" if chain_errors else ""
+            raise InvalidCertificate(
+                "No trusted signing certificate found: none of the certificates supplied with the "
+                f"signature could be chained to the configured trust root at the verification time.{detail}"
+            )
+
+        verified_signers = []
+        key_verification_error: Optional[Exception] = None
+        for der, certificate in trusted_candidates:
+            try:
+                verified_signed_info_c14n, key_used = self._verify_signature_with_pubkey(
+                    signed_info_c14n=signed_info_c14n,
+                    raw_signature=raw_signature,
+                    signing_certificate=certificate,
+                    signature_alg=signature_alg,
+                )
+            except (cryptography.exceptions.InvalidSignature, InvalidInput) as exc:
+                # This trusted certificate is not the signer (wrong key, incompatible key type, or a
+                # signature it cannot validate). Keep looking among the other trusted leaves.
+                key_verification_error = exc
+                continue
+            verified_signers.append((der, certificate, verified_signed_info_c14n, key_used))
+
+        if not verified_signers:
+            raise InvalidSignature(
+                "A trusted X.509 leaf certificate was found, but none of the candidate certificates' "
+                f"public keys verified the SignedInfo signature: {key_verification_error}"
+            )
+
+        if len(verified_signers) > 1:
+            raise InvalidCertificate(
+                f"Multiple distinct signing certificates ({len(verified_signers)}) each chain to the "
+                "trust root and verify the SignedInfo signature; the signer cannot be determined uniquely"
+            )
+
+        return verified_signers[0]
+
     def _match_key_values(self, key_value, der_encoded_key_value, signing_cert, signature_alg):
         if self.config.ignore_ambiguous_key_info is False:
             return
@@ -298,6 +463,49 @@ class XMLVerifier(XMLSignatureProcessor):
             raise InvalidInput(f"Signature method {signature_alg.name} forbidden by configuration")
 
     def verify(
+        self,
+        data,
+        *,
+        x509_cert: Optional[Union[str, x509.Certificate]] = None,
+        cert_subject_name: Optional[str] = None,
+        cert_resolver: Optional[Callable] = None,
+        ca_pem_file: Optional[Union[str, bytes]] = None,
+        hmac_key: Optional[bytes] = None,
+        validate_schema: bool = True,
+        parser=None,
+        uri_resolver: Optional[Callable] = None,
+        id_attribute: Optional[str] = None,
+        expect_config: SignatureConfiguration = SignatureConfiguration(),
+        allow_omissions: bool = False,
+        **deprecated_kwargs,
+    ) -> Union[VerifyResult, List[VerifyResult]]:
+        """
+        Verify the XML signature supplied in ``data`` and return a :class:`VerifyResult` (or a list of them
+        when more than one reference is expected). See :meth:`_verify_impl` for the full parameter documentation
+        and semantics.
+
+        Each call independently pins its trust roots and verification time and runs with isolated per-call
+        instance state, so reentrant use of the same verifier instance (for example from a ``uri_resolver``)
+        cannot affect the outer verification.
+        """
+        with self._verify_call_scope(id_attribute=id_attribute):
+            return self._verify_impl(
+                data,
+                x509_cert=x509_cert,
+                cert_subject_name=cert_subject_name,
+                cert_resolver=cert_resolver,
+                ca_pem_file=ca_pem_file,
+                hmac_key=hmac_key,
+                validate_schema=validate_schema,
+                parser=parser,
+                uri_resolver=uri_resolver,
+                id_attribute=id_attribute,
+                expect_config=expect_config,
+                allow_omissions=allow_omissions,
+                **deprecated_kwargs,
+            )
+
+    def _verify_impl(
         self,
         data,
         *,
@@ -406,6 +614,11 @@ class XMLVerifier(XMLSignatureProcessor):
 
         :raises: :class:`signxml.exceptions.InvalidSignature`
         """
+        # Pin this call's verification time up front; every certificate validity check for this call
+        # uses it, so a certificate expiring while the call is in progress cannot change the result.
+        call_verification_time = datetime.now(timezone.utc)
+        signature_cert_der: Optional[bytes] = None
+
         self.hmac_key = hmac_key
         if hmac_key is not None:
             if expect_config.signature_methods == SignatureConfiguration().signature_methods:  # default value
@@ -465,31 +678,26 @@ class XMLVerifier(XMLSignatureProcessor):
             if self.x509_cert is None:
                 if x509_data is None:
                     raise InvalidInput("Expected a X.509 certificate based signature")
-                certs = [cert.text for cert in self._findall(x509_data, "X509Certificate")]
-                if len(certs) == 0:
-                    x509_iss = x509_data.find("ds:X509IssuerSerial/ds:X509IssuerName", namespaces=namespaces)
-                    x509_sn = x509_data.find("ds:X509IssuerSerial/ds:X509SerialNumber", namespaces=namespaces)
-                    x509_digest = x509_data.find("dsig11:X509Digest", namespaces=namespaces)
-                    if cert_resolver and any(i is not None for i in (x509_iss, x509_sn, x509_digest)):
-                        cert_chain = cert_resolver(
-                            x509_issuer_name=x509_iss.text if x509_iss is not None else None,
-                            x509_serial_number=x509_sn.text if x509_sn is not None else None,
-                            x509_digest=x509_digest.text if x509_digest is not None else None,
-                        )
-                        if len(cert_chain) == 0:
-                            raise InvalidCertificate("No certificate found for given X509 data")
-                        if not all(isinstance(c, x509.Certificate) for c in cert_chain):
-                            cert_chain = [x509.load_pem_x509_certificate(add_pem_header(cert)) for cert in cert_chain]
-                    else:
-                        msg = "Expected to find an X509Certificate element in the signature"
-                        msg += " (X509SubjectName, X509SKI are not supported)"
-                        raise InvalidInput(msg)
-                else:
-                    cert_chain = [x509.load_pem_x509_certificate(add_pem_header(cert)) for cert in certs]
 
-                cert_verifier = self.get_cert_chain_verifier(ca_pem_file=ca_pem_file)
-
-                signing_cert = cert_verifier.verify(cert_chain)
+                # Build the chain verifier first: its constructor snapshots the trust-root PEM bytes
+                # and the call's verification time is pinned, before any user-supplied cert_resolver
+                # callback (which could rewrite ca_pem_file) runs.
+                cert_chain_verifier = self._build_call_cert_chain_verifier(
+                    ca_pem_file=ca_pem_file, verification_time=call_verification_time
+                )
+                candidates = self._gather_signing_candidates(x509_data, cert_resolver)
+                (
+                    signature_cert_der,
+                    signing_cert,
+                    verified_signed_info_c14n,
+                    key_used,
+                ) = self._select_signing_certificate(
+                    candidates=candidates,
+                    signed_info_c14n=signed_info_c14n,
+                    raw_signature=raw_signature,
+                    signature_alg=signature_alg,
+                    cert_chain_verifier=cert_chain_verifier,
+                )
             elif isinstance(self.x509_cert, x509.Certificate):
                 signing_cert = self.x509_cert
             else:
@@ -501,16 +709,22 @@ class XMLVerifier(XMLSignatureProcessor):
                 if subject_cn_from_signing_cert != cert_subject_name:
                     raise InvalidSignature("Certificate subject common name mismatch")
 
-            try:
-                verified_signed_info_c14n, key_used = self._verify_signature_with_pubkey(
-                    signed_info_c14n=signed_info_c14n,
-                    raw_signature=raw_signature,
-                    signing_certificate=signing_cert,
-                    signature_alg=signature_alg,
-                )
-            except cryptography.exceptions.InvalidSignature as e:
-                raise InvalidSignature(f"Signature verification failed: {e}")
+            if self.x509_cert is not None:
+                # An explicitly supplied certificate overrides the signature's certificate pool and is
+                # used directly; its selected DER is not reported as signature_cert.
+                try:
+                    verified_signed_info_c14n, key_used = self._verify_signature_with_pubkey(
+                        signed_info_c14n=signed_info_c14n,
+                        raw_signature=raw_signature,
+                        signing_certificate=signing_cert,
+                        signature_alg=signature_alg,
+                    )
+                except cryptography.exceptions.InvalidSignature as e:
+                    raise InvalidSignature(f"Signature verification failed: {e}")
 
+            # The unique signer is selected (and its SignedInfo signature checked) above. Only now run
+            # the existing KeyValue cross-check; reference resolution and digest verification follow,
+            # so external references are never read while probing candidate certificates.
             self._match_key_values(
                 key_value=key_value,
                 der_encoded_key_value=der_encoded_key_value,
@@ -546,7 +760,7 @@ class XMLVerifier(XMLSignatureProcessor):
 
         if allow_omissions:
             omission_results, reference_count = self._verify_references_with_omissions(
-                references, root, uri_resolver, c14n_algorithm, signature, key_used
+                references, root, uri_resolver, c14n_algorithm, signature, key_used, signature_cert_der
             )
             if type(self.config.expect_references) is int and reference_count != self.config.expect_references:
                 msg = "Expected to find {} references, but found {}"
@@ -556,7 +770,16 @@ class XMLVerifier(XMLSignatureProcessor):
         verify_results: List[VerifyResult] = []
         for idx, reference in enumerate(references):
             verify_results.append(
-                self._verify_reference(reference, idx, root, uri_resolver, c14n_algorithm, signature, key_used)
+                self._verify_reference(
+                    reference,
+                    idx,
+                    root,
+                    uri_resolver,
+                    c14n_algorithm,
+                    signature,
+                    key_used,
+                    signature_cert_der,
+                )
             )
 
         if type(self.config.expect_references) is int and len(verify_results) != self.config.expect_references:
@@ -577,6 +800,7 @@ class XMLVerifier(XMLSignatureProcessor):
         c14n_algorithm,
         signature,
         signature_key_used,
+        signature_cert_der: Optional[bytes] = None,
     ):
         """
         Verify references for a partial delivery. Returns the list of VerifyResults for the business
@@ -598,7 +822,14 @@ class XMLVerifier(XMLSignatureProcessor):
         # verifying that reference's digest authenticates the authorization as it was at signing time.
         authz_idx, authz_ref = authorizations[0]
         authz_result = self._verify_reference_for_omissions(
-            authz_ref, authz_idx, root, uri_resolver, c14n_algorithm, signature, signature_key_used
+            authz_ref,
+            authz_idx,
+            root,
+            uri_resolver,
+            c14n_algorithm,
+            signature,
+            signature_key_used,
+            signature_cert_der,
         )
         omittable_groups = self._parse_omission_authorization(authz_result.signed_xml)
 
@@ -632,7 +863,14 @@ class XMLVerifier(XMLSignatureProcessor):
                 continue
             verify_results.append(
                 self._verify_reference_for_omissions(
-                    reference, idx, root, uri_resolver, c14n_algorithm, signature, signature_key_used
+                    reference,
+                    idx,
+                    root,
+                    uri_resolver,
+                    c14n_algorithm,
+                    signature,
+                    signature_key_used,
+                    signature_cert_der,
                 )
             )
 
@@ -660,10 +898,18 @@ class XMLVerifier(XMLSignatureProcessor):
         c14n_algorithm,
         signature,
         signature_key_used,
+        signature_cert_der: Optional[bytes] = None,
     ):
         try:
             return self._verify_reference(
-                reference, index, root, uri_resolver, c14n_algorithm, signature, signature_key_used
+                reference,
+                index,
+                root,
+                uri_resolver,
+                c14n_algorithm,
+                signature,
+                signature_key_used,
+                signature_cert_der,
             )
         except InvalidSignature:
             raise
@@ -725,6 +971,7 @@ class XMLVerifier(XMLSignatureProcessor):
         c14n_algorithm,
         signature,
         signature_key_used,
+        signature_cert_der: Optional[bytes] = None,
     ):
         copied_root = self._fromstring(self._tostring(root))
         copied_signature_ref = self._get_signature(copied_root)
@@ -755,7 +1002,13 @@ class XMLVerifier(XMLSignatureProcessor):
             signature_key = signature_key_used
         else:
             signature_key = signature_key_used.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
-        return VerifyResult(payload_c14n, payload_c14n_xml, signature, signature_key=signature_key)
+        return VerifyResult(
+            payload_c14n,
+            payload_c14n_xml,
+            signature,
+            signature_key=signature_key,
+            signature_cert=signature_cert_der,
+        )
 
     def validate_schema(self, signature):
         last_exception = None
@@ -863,3 +1116,7 @@ class XMLVerifier(XMLSignatureProcessor):
         if result is not None:
             result = bytes_to_long(b64decode(result.text))
         return result
+
+# The public ``verify`` wrapper only adds per-call state isolation; the implementation
+# carries the full parameter documentation, so expose it on the public method as well.
+XMLVerifier.verify.__doc__ = XMLVerifier._verify_impl.__doc__

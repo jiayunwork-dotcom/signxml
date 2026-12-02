@@ -117,6 +117,52 @@ Assuming ``metadata.xml`` contains SAML metadata for the assertion source:
  subject name that must be in the signing X.509 certificate given by the signature (verified as if it were a
  domain name), or ``ca_pem_file`` to give a custom CA.
 
+Automatic selection of the signing certificate
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When no explicit ``x509_cert`` is given and the signature carries ``X509Certificate`` elements (or a
+``cert_resolver`` callback supplies them), SignXML selects the signer automatically. The certificate list has no
+required ordering: every distinct DER certificate is tried as a potential leaf, with all the other certificates
+available as chain intermediates. Byte-identical DER certificates count as one; a certificate with several valid
+paths still counts once, while two reissued certificates that share the same public key but have distinct DER
+bytes are separate candidates.
+
+A candidate is the signer only when both conditions hold:
+
+1. It builds a trusted path to the trust roots given by ``ca_pem_file`` (or the system CA store), using the
+   certificates supplied with the signature, at the verification time pinned for that ``verify()`` call. The
+   trust-root PEM data and the verification time are captured when the call starts, so rewriting the roots file
+   or a certificate expiring during the call cannot change its conclusion.
+2. Its own public key verifies the canonicalized ``SignedInfo`` signature.
+
+If no candidate chains to a trust root, or if more than one distinct candidate satisfies both conditions,
+``verify()`` raises ``signxml.exceptions.InvalidCertificate``. If at least one candidate is a trusted
+leaf but none of its keys verifies ``SignedInfo``, it raises
+``signxml.exceptions.InvalidSignature``. The ``cert_resolver`` callback (used for
+``X509IssuerSerial``/``X509Digest`` references) goes through the exact same selection rules.
+
+After the unique signer is selected, the existing ``KeyValue`` cross-check runs, followed by reference and
+digest verification; external references are only resolved at that point, so a reference is never resolved once
+per candidate certificate and the ``uri_resolver`` call count does not grow with the candidate count. Each
+``verify()`` call also uses isolated per-call state, so a ``uri_resolver`` that reuses the same
+``XMLVerifier`` instance to verify another document (even one that fails) cannot affect the outer verification.
+
+On success, each ``signxml.VerifyResult`` exposes the selected certificate's DER bytes in
+``signature_cert`` (``None`` when ``x509_cert`` was passed explicitly or the signature does not use X.509,
+such as HMAC or a bare ``KeyValue``); ``signature_key`` and the reference results are returned as before.
+
+A self-contained, runnable walkthrough using ``test/example.xml`` and ``test/example.key`` (with a freshly
+generated CA chain and the leaf placed in the middle of the certificate list) is at
+``test/cert_selection_usage.py``; the full behavior is covered by ``test/test_cert_selection.py``.
+
+.. code-block:: python
+
+    from signxml import XMLVerifier
+
+    result = XMLVerifier().verify(signed_xml, ca_pem_file="roots.pem")
+    selected_cert_der = result.signature_cert  # DER bytes of the unique signer certificate
+    signing_public_key_pem = result.signature_key
+
 XML signature construction methods: enveloped, detached, enveloping
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 The XML Signature specification defines three ways to compose a signature with the data being signed: enveloped,

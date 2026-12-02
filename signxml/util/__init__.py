@@ -192,6 +192,28 @@ def iterate_pem(certs):
         yield match
 
 
+def load_ca_pem_bytes(ca_pem_file) -> bytes:
+    """
+    Read the PEM trust roots identified by ``ca_pem_file`` and return their bytes.
+
+    ``ca_pem_file`` is normally a filesystem path given as ``str`` or ``bytes`` (the form used by
+    :meth:`signxml.XMLVerifier.verify`). PEM content passed directly as a ``str``/``bytes`` value is
+    also accepted. Reading the roots once at the start of a verification call pins the trust store for
+    the whole call, so a later rewrite of the file cannot change the verification result.
+    """
+    if ca_pem_file is None:
+        with open(certifi.where(), "rb") as fh:
+            return fh.read()
+    if isinstance(ca_pem_file, str):
+        if ca_pem_file.strip().startswith(PEM_HEADER):
+            return ca_pem_file.encode("utf-8")
+    elif isinstance(ca_pem_file, bytes):
+        if ca_pem_file.strip().startswith(PEM_HEADER.encode("ascii")):
+            return ca_pem_file
+    with open(ca_pem_file, "rb") as fh:
+        return fh.read()
+
+
 def hmac_sha1(key, message):
     hasher = hmac.HMAC(key, hashes.SHA1())
     hasher.update(message)
@@ -251,11 +273,12 @@ class X509CertChainVerifier:
             ca_pem_file = certifi.where()
         self.ca_pem_file = ca_pem_file
         self.verification_time = verification_time
+        # Snapshot the trust roots now, for the lifetime of this verification call.
+        self.ca_pem_bytes = load_ca_pem_bytes(ca_pem_file)
 
     @property
     def store(self):
-        with open(self.ca_pem_file, "rb") as pems:
-            certs = x509.load_pem_x509_certificates(pems.read())
+        certs = x509.load_pem_x509_certificates(self.ca_pem_bytes)
         return x509.verification.Store(certs)
 
     @property
@@ -274,6 +297,21 @@ class X509CertChainVerifier:
         leaf, intermediates = cert_chain[0], cert_chain[1:]
         result = self.verifier.verify(leaf=leaf, intermediates=intermediates)
         return result.chain[0]
+
+    def verify_leaf(self, leaf, intermediates):
+        """
+        Validate a single candidate end-entity certificate against the pinned trust store.
+
+        ``intermediates`` is the unordered pool of certificates supplied with the signature (any order,
+        duplicates allowed); the path builder selects the certificates it needs. Return the validated
+        certificate chain. Raise :class:`~signxml.exceptions.InvalidCertificate` if the leaf does not chain
+        to a trust root at the pinned verification time or fails the verifier's extension policies.
+        """
+        try:
+            result = self.verifier.verify(leaf=leaf, intermediates=list(intermediates))
+        except x509.verification.VerificationError as e:
+            raise InvalidCertificate(str(e)) from e
+        return result.chain
 
     def verify(self, cert_chain):
         try:

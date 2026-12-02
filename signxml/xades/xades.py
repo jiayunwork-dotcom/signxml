@@ -71,7 +71,7 @@ class XAdESVerifyResult(VerifyResult):
     A subclass of :class:`signxml.VerifyResult`. See VerifyResult for attribute semantics not covered here.
     """
 
-    signed_properties: _Element
+    signed_properties: Optional[_Element] = None
     "The XAdES SignedProperties element that was verified as signed by the signature"
 
 
